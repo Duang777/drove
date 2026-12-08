@@ -538,10 +538,22 @@ Drove 跑的是厂商自己的 CLI，不接它们的私有 SDK。它现在提供
 每个目录有自己的 `AGENTS.md`，以最近的一份为准。提交说明使用 Conventional Commits：`feat:`、`fix:`、`refactor:`、`docs:`、`test:`。
 
 ```bash
-make test   # go test ./... -race，并打印覆盖率摘要
+make test             # 全部包的 race 测试，并打印覆盖率摘要
+make test-workspace   # 只跑 internal/workspace 的 race 测试
 make vet
-make lint   # gofmt + vet
+make lint             # gofmt + vet
 ```
+
+`internal/workspace` 有 200 多个测试，每个都要建临时仓库并多次启动 git，在 macOS 上串行跑完会超过 `go test` 默认的 10 分钟时限。`make test` 因此不再用 `go test ./...` 直接跑这个包，而是交给 `scripts/test-workspace.sh`：编译一次测试二进制，把测试分给多个进程并发执行，每个分片独立计时，结束后核对实际结果数与分配数。常用调节：
+
+```bash
+SHARDS=4 make test-workspace                     # 并发进程数，默认取 CPU 核数（最多 8）
+TIMEOUT=30m make test-workspace                  # 每个分片的超时，默认 20m
+RUN='^TestCleanup' make test-workspace           # 只跑名称匹配的测试
+RACE=0 make test-workspace                       # 关闭 -race
+```
+
+这个包的测试靠 `t.Setenv` 注入假 git，不能使用 `t.Parallel()`，所以并行只能在进程级做。
 
 前端类型检查和构建：
 
