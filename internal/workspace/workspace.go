@@ -24,6 +24,7 @@ const (
 	repositoryHashLen        = 16
 	branchOwnershipRefPrefix = "refs/drove/preparations/"
 	branchOwnershipLogPrefix = "drove preparation "
+	unknownProtectionReason  = "workspace protection provenance is unknown"
 )
 
 var (
@@ -31,8 +32,8 @@ var (
 	ErrNotRepository = errors.New("workspace: source is not a Git repository")
 	// ErrInvalidBranch means a requested local branch name is invalid.
 	ErrInvalidBranch = errors.New("workspace: invalid branch")
-	// ErrDirty means a managed worktree has uncommitted changes.
-	ErrDirty = errors.New("workspace: worktree has uncommitted changes")
+	// ErrDirty means a managed worktree failed a non-force removal safety check.
+	ErrDirty = errors.New("workspace: worktree removal blocked")
 	// ErrNotFound means no managed worktree matches the requested Agent ID.
 	ErrNotFound = errors.New("workspace: managed worktree not found")
 
@@ -48,6 +49,8 @@ type Workspace struct {
 	Dirty      bool   `json:"dirty"`
 	Detached   bool   `json:"detached,omitempty"`
 	Missing    bool   `json:"missing,omitempty"`
+	// DirtyReason explains why the worktree is dirty.
+	DirtyReason string `json:"dirty_reason,omitempty"`
 
 	createdBranch      bool
 	branchOperationID  string
@@ -1124,40 +1127,55 @@ func (m *Manager) inspectAtRoot(
 	if err != nil {
 		return Workspace{}, fmt.Errorf("workspace: inspect status for %q: %w", path, err)
 	}
-	protectionKnown := recorded != nil && recorded.ProtectionKnown
-	dirty := !protectionKnown || workspaceStatusDirty(status, recorded)
+	dirtyReason, err := inspectDirtyReason(root, status, recorded)
+	if err != nil {
+		return Workspace{}, err
+	}
 	var includedPaths []string
 	if recorded != nil {
 		includedPaths = append([]string(nil), recorded.IncludedPaths...)
-	}
-	if !dirty {
-		for _, relative := range includedPaths {
-			changed, err := includedFileChanged(root, relative, recorded.IncludedFingerprints[relative])
-			if err != nil {
-				return Workspace{}, fmt.Errorf(
-					"workspace: inspect included path %q: %w",
-					relative,
-					err,
-				)
-			}
-			if changed {
-				dirty = true
-				break
-			}
-		}
 	}
 	return Workspace{
 		AgentID:           agentID,
 		Repository:        repository,
 		Path:              path,
 		Branch:            branch,
-		Dirty:             dirty,
+		Dirty:             dirtyReason != "",
+		DirtyReason:       dirtyReason,
 		Detached:          detached,
 		gitDirectory:      gitDirectory,
 		directoryIdentity: directoryIdentity,
-		protectionKnown:   protectionKnown,
+		protectionKnown:   recorded != nil && recorded.ProtectionKnown,
 		includedPaths:     includedPaths,
 	}, nil
+}
+
+func inspectDirtyReason(root *os.Root, status []byte, recorded *workspaceRecord) (string, error) {
+	if recorded == nil || !recorded.ProtectionKnown {
+		return unknownProtectionReason, nil
+	}
+	if workspaceStatusDirty(status, recorded) {
+		return "uncommitted Git changes", nil
+	}
+	for _, relative := range recorded.IncludedPaths {
+		expected, hasChecksum := recorded.IncludedFingerprints[relative]
+		changed, err := includedFileChanged(root, relative, expected)
+		if err != nil {
+			return "", fmt.Errorf("workspace: inspect included path %q: %w", relative, err)
+		}
+		if !changed {
+			continue
+		}
+		if !hasChecksum {
+			return fmt.Sprintf(
+				"legacy record is missing a checksum for .worktreeinclude copy %q. "+
+					"Review and move the recorded include copies out of the worktree, then retry",
+				relative,
+			), nil
+		}
+		return fmt.Sprintf(".worktreeinclude copy %q has changed", relative), nil
+	}
+	return "", nil
 }
 
 func workspaceStatusDirty(
@@ -1169,7 +1187,7 @@ func workspaceStatusDirty(
 			continue
 		}
 		if name, untracked := strings.CutPrefix(line, "?? "); untracked && recorded != nil {
-			if _, included := recorded.IncludedFingerprints[filepath.FromSlash(name)]; included {
+			if _, included := slices.BinarySearch(recorded.IncludedPaths, filepath.FromSlash(name)); included {
 				continue
 			}
 		}

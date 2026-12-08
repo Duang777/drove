@@ -250,6 +250,15 @@ func TestHandleWorkspaceCreateRequiresWorktreeRequest(t *testing.T) {
 
 func TestWorkspaceCleanupIsLocalAndRejectsActiveSession(t *testing.T) {
 	dataDir := t.TempDir()
+	repository := newAPIWorkspaceRepository(t)
+	for name, contents := range map[string]string{
+		".worktreeinclude": ".env\n",
+		".env":             "TOKEN=local\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repository, name), []byte(contents), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
 	server, manager, _ := newTestServerWithOptions(
 		t,
 		true,
@@ -259,7 +268,7 @@ func TestWorkspaceCleanupIsLocalAndRejectsActiveSession(t *testing.T) {
 	status, err := manager.Start(context.Background(), session.StartRequest{
 		Vendor:   "generic",
 		Command:  "/bin/cat",
-		Dir:      newAPIWorkspaceRepository(t),
+		Dir:      repository,
 		Worktree: &session.WorktreeRequest{},
 	})
 	if err != nil {
@@ -304,16 +313,35 @@ func TestWorkspaceCleanupIsLocalAndRejectsActiveSession(t *testing.T) {
 	}
 	waitForDetachedAPIStatus(t, manager, agent.ID(status.AgentID))
 
-	cleanupRequest := httptest.NewRequest(
-		http.MethodDelete,
-		path+"?force=false",
-		nil,
-	)
-	cleanupRequest.Host = "drove.local"
-	cleanupRequest.Header.Set("Authorization", "Bearer "+testControlToken)
-	cleanupResponse := httptest.NewRecorder()
-	server.Handler(LocalAccess, "drove.local").
-		ServeHTTP(cleanupResponse, cleanupRequest)
+	deleteWorkspace := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodDelete, path+"?force=false", nil)
+		req.Host = "drove.local"
+		req.Header.Set("Authorization", "Bearer "+testControlToken)
+		rec := httptest.NewRecorder()
+		server.Handler(LocalAccess, "drove.local").ServeHTTP(rec, req)
+		return rec
+	}
+	copyPath := filepath.Join(status.Dir, ".env")
+	if err := os.WriteFile(copyPath, []byte("TOKEN=other\n"), 0o600); err != nil {
+		t.Fatalf("modify included file: %v", err)
+	}
+	blocked := deleteWorkspace()
+	var failure struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(blocked.Body).Decode(&failure); err != nil {
+		t.Fatalf("decode cleanup error: %v", err)
+	}
+	if blocked.Code != http.StatusConflict ||
+		!strings.Contains(failure.Error, `.worktreeinclude copy ".env" has changed`) ||
+		strings.Contains(failure.Error, "uncommitted") {
+		t.Fatalf("cleanup response = %d %q, want 409 with modified copy reason", blocked.Code, failure.Error)
+	}
+	if err := os.WriteFile(copyPath, []byte("TOKEN=local\n"), 0o600); err != nil {
+		t.Fatalf("restore included file: %v", err)
+	}
+
+	cleanupResponse := deleteWorkspace()
 	if cleanupResponse.Code != http.StatusOK {
 		t.Fatalf(
 			"cleanup response = %d %q, want 200",
