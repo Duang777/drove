@@ -544,7 +544,7 @@ make vet
 make lint             # gofmt + vet
 ```
 
-`internal/workspace` 有 200 多个测试，每个都要建临时仓库并多次启动 git，在 macOS 上串行跑完会超过 `go test` 默认的 10 分钟时限。`make test` 因此不再用 `go test ./...` 直接跑这个包，而是交给 `scripts/test-workspace.sh`：编译一次测试二进制，把测试分给多个进程并发执行，每个分片独立计时，结束后核对实际结果数与分配数。常用调节：
+`internal/workspace` 有 200 多个测试，每个都要建临时仓库并多次启动 git，在 macOS 上串行跑完接近 `go test` 默认的 10 分钟时限（10 核 macOS 带 `-race` 实测约 540 秒），慢一点的机器就会超时。`make test` 因此不再用 `go test ./...` 直接跑这个包，而是交给 `scripts/test-workspace.sh`：编译一次测试二进制，把测试分给多个进程并发执行，每个分片独立计时，结束后核对实际结果数与分配数。常用调节：
 
 ```bash
 SHARDS=4 make test-workspace                     # 并发进程数，默认取 CPU 核数（最多 8）
