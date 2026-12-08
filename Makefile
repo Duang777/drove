@@ -18,8 +18,14 @@ build-daemon:
 
 ## test: 运行全部单元测试（含 race）；internal/workspace 走分片并行，覆盖率合并后汇总
 test:
-	$(GO) test $$($(GO) list ./... | grep -vx '$(MODULE)/internal/workspace') -race -coverprofile=coverage.out
-	GO=$(GO) COVERPROFILE=coverage.workspace.out scripts/test-workspace.sh
+	packages=$$($(GO) list -race ./...) || exit $$?; \
+	packages=$$(printf '%s\n' "$$packages" | awk '$$0 != "$(MODULE)/internal/workspace"') || exit $$?; \
+	if [ -n "$$packages" ]; then \
+		$(GO) test -race -coverprofile=coverage.out $$packages; \
+	else \
+		printf 'mode: atomic\n' > coverage.out; \
+	fi
+	GO=$(GO) RUN=. RACE=1 COVERPROFILE=coverage.workspace.out scripts/test-workspace.sh
 	tail -n +2 coverage.workspace.out >> coverage.out
 	rm -f coverage.workspace.out
 	$(GO) tool cover -func=coverage.out | tail -n 1

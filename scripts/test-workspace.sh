@@ -33,12 +33,16 @@ esac
 
 cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 shards=${SHARDS:-$((cpus > 8 ? 8 : cpus))}
-case "$shards" in
-'' | *[!0-9]* | 0)
+valid_shard_count() {
+	case "$1" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -gt 0 ] 2>/dev/null
+}
+if ! valid_shard_count "$shards"; then
 	printf 'SHARDS must be a positive integer, got %s\n' "$shards" >&2
 	exit 2
-	;;
-esac
+fi
 
 work=$(mktemp -d)
 keep=0
@@ -67,7 +71,13 @@ printf 'build %s test binary (race=%s)\n' "$package" "$race"
 # 测试二进制要在包目录运行，与 go test 的工作目录保持一致。
 # 插桩二进制在未设置 GOCOVERDIR 时会打印警告，列名阶段不收集覆盖率，指向临时目录即可。
 cd "$root/internal/workspace"
-GOCOVERDIR="$work" "$work/workspace.test" -test.list "$run" | grep '^Test' >"$work/all.list" || true
+GOCOVERDIR="$work" "$work/workspace.test" -test.list "$run" >"$work/test.list" || {
+	status=$?
+	printf 'failed to list %s tests (exit %s)\n' "$package" "$status" >&2
+	cat "$work/test.list" >&2 || true
+	exit "$status"
+}
+awk '/^Test/' "$work/test.list" >"$work/all.list"
 total=$(wc -l <"$work/all.list" | tr -d ' ')
 if [ "$total" -eq 0 ]; then
 	printf 'no tests match RUN=%s\n' "$run" >&2
@@ -84,20 +94,19 @@ shard=0
 while [ "$shard" -lt "$shards" ]; do
 	awk -v n="$shards" -v i="$shard" '(NR - 1) % n == i' "$work/all.list" >"$work/shard-$shard.list"
 	pattern="^($(paste -s -d'|' "$work/shard-$shard.list"))\$"
-	cover_flag=
+	set -- -test.v -test.count=1 -test.timeout="$timeout" -test.run "$pattern"
 	if [ -n "$coverprofile" ]; then
-		cover_flag="-test.coverprofile=$work/shard-$shard.cover"
+		set -- "$@" "-test.coverprofile=$work/shard-$shard.cover"
 	fi
 	# 不经子 shell 启动，使 $! 就是测试进程本身，中断时才能杀掉它。
-	# shellcheck disable=SC2086
-	"$work/workspace.test" -test.v -test.count=1 -test.timeout="$timeout" \
-		-test.run "$pattern" $cover_flag >"$work/shard-$shard.log" 2>&1 &
+	"$work/workspace.test" "$@" >"$work/shard-$shard.log" 2>&1 &
 	pids="$pids $!"
 	shard=$((shard + 1))
 done
 
 failed=0
 shard=0
+reported_total=0
 for pid in $pids; do
 	status=0
 	wait "$pid" || status=$?
@@ -107,6 +116,7 @@ for pid in $pids; do
 	skipped=$(grep -c '^--- SKIP: ' "$log" || true)
 	failures=$(grep -c '^--- FAIL: ' "$log" || true)
 	reported=$((passed + skipped + failures))
+	reported_total=$((reported_total + reported))
 	if [ "$status" -ne 0 ] || [ "$failures" -ne 0 ] || [ "$reported" -ne "$assigned" ]; then
 		failed=1
 		printf 'shard %s FAIL: exit=%s assigned=%s pass=%s skip=%s fail=%s\n' \
@@ -118,6 +128,12 @@ for pid in $pids; do
 	fi
 	shard=$((shard + 1))
 done
+
+if [ "$shard" -ne "$shards" ] || [ "$reported_total" -ne "$total" ]; then
+	failed=1
+	printf 'expected %s shards and %s tests, got %s shards and %s tests\n' \
+		"$shards" "$total" "$shard" "$reported_total" >&2
+fi
 
 if [ "$failed" -ne 0 ]; then
 	keep=1
