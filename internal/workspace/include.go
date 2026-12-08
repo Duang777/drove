@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -26,10 +27,22 @@ const (
 	maxWorktreeIncludeSize = 1024 * 1024
 )
 
+var errIncludedParentNotDirectory = errors.New("not a real directory")
+
 type includeSelection struct {
 	paths    []string
 	manifest []byte
 	exists   bool
+}
+
+type includedFileFingerprint struct {
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+func (f includedFileFingerprint) valid() bool {
+	digest, err := hex.DecodeString(f.SHA256)
+	return f.Size >= 0 && len(digest) == sha256.Size && err == nil
 }
 
 func includeManifestTemporaryName() string {
@@ -62,7 +75,7 @@ func (m *Manager) copyIncludedSelection(
 	repository repositoryCapability,
 	target Workspace,
 	selection includeSelection,
-) ([]string, error) {
+) (map[string]includedFileFingerprint, error) {
 	if err := m.verifyIncludeSelection(
 		ctx,
 		sourcePath,
@@ -72,7 +85,7 @@ func (m *Manager) copyIncludedSelection(
 	); err != nil {
 		return nil, err
 	}
-	copiedPaths, err := m.copyIncludedFiles(
+	fingerprints, err := m.copyIncludedFiles(
 		sourceRoot,
 		target,
 		selection.paths,
@@ -89,14 +102,14 @@ func (m *Manager) copyIncludedSelection(
 	); err != nil {
 		return nil, err
 	}
-	return copiedPaths, nil
+	return fingerprints, nil
 }
 
 func (m *Manager) copyIncludedFiles(
 	source *os.Root,
 	target Workspace,
 	paths []string,
-) (_ []string, result error) {
+) (_ map[string]includedFileFingerprint, result error) {
 	destinationBucket, err := m.openManagedBucketRoot(target)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -153,26 +166,28 @@ func (m *Manager) copyIncludedFiles(
 			"workspace: target tracked-path snapshot is unavailable",
 		)
 	}
-	copiedPaths := make([]string, 0, len(paths))
+	fingerprints := make(map[string]includedFileFingerprint, len(paths))
 	for _, relative := range paths {
 		key := trackedPathKey(relative, target.trackedIgnoreCase)
 		if _, tracked := target.trackedPaths[key]; tracked {
 			continue
 		}
-		if err := copyIncludedPath(
+		fingerprint, err := copyIncludedPath(
 			source,
 			destinationBucket,
 			destination,
 			target.AgentID,
 			relative,
-		); err != nil {
+			nil,
+		)
+		if err != nil {
 			return nil, fmt.Errorf(
 				"workspace: copy included path %q: %w",
 				relative,
 				err,
 			)
 		}
-		copiedPaths = append(copiedPaths, relative)
+		fingerprints[relative] = fingerprint
 	}
 	destinationIdentity, err = openedDirectoryIdentity(destination)
 	if err != nil {
@@ -196,7 +211,7 @@ func (m *Manager) copyIncludedFiles(
 			err,
 		)
 	}
-	return copiedPaths, nil
+	return fingerprints, nil
 }
 
 func (m *Manager) worktreeTrackedPaths(
@@ -789,38 +804,82 @@ func validateIncludedPath(path string) (string, error) {
 	return clean, nil
 }
 
+func includedFileChanged(
+	root *os.Root,
+	relative string,
+	expected includedFileFingerprint,
+) (_ bool, result error) {
+	directory, name := filepath.Dir(relative), filepath.Base(relative)
+	parent, owned, err := openIncludedParent(root, directory, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if errors.Is(err, errIncludedParentNotDirectory) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if owned {
+		defer func() { result = errors.Join(result, parent.Close()) }()
+	}
+	info, err := parent.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect copy: %w", err)
+	}
+	if expected.SHA256 == "" || !info.Mode().IsRegular() || info.Size() != expected.Size {
+		return true, nil
+	}
+	file, err := parent.Open(name)
+	if err != nil {
+		return false, fmt.Errorf("open copy: %w", err)
+	}
+	defer func() { result = errors.Join(result, file.Close()) }()
+	opened, err := file.Stat()
+	if err != nil {
+		return false, fmt.Errorf("inspect opened copy: %w", err)
+	}
+	if !os.SameFile(info, opened) || opened.Mode() != info.Mode() || opened.Size() != info.Size() {
+		return true, nil
+	}
+	digest := sha256.New()
+	size, err := io.Copy(digest, io.LimitReader(file, expected.Size))
+	if err != nil {
+		return false, fmt.Errorf("read copy: %w", err)
+	}
+	current, err := parent.Lstat(name)
+	if err != nil {
+		return false, fmt.Errorf("reinspect copy: %w", err)
+	}
+	if err := verifyRootEntryUnchanged(root, directory, parent); err != nil {
+		return false, fmt.Errorf("reverify copy parent: %w", err)
+	}
+	return size != expected.Size ||
+		!os.SameFile(opened, current) ||
+		current.Size() != opened.Size() ||
+		current.Mode() != opened.Mode() ||
+		!current.ModTime().Equal(opened.ModTime()) ||
+		hex.EncodeToString(digest.Sum(nil)) != expected.SHA256, nil
+}
+
 func copyIncludedPath(
 	sourceRoot *os.Root,
 	destinationBucket *os.Root,
 	destinationRoot *os.Root,
 	destinationName string,
 	relative string,
-) error {
-	return copyIncludedPathAfterCopy(
-		sourceRoot,
-		destinationBucket,
-		destinationRoot,
-		destinationName,
-		relative,
-		nil,
-	)
-}
-
-func copyIncludedPathAfterCopy(
-	sourceRoot *os.Root,
-	destinationBucket *os.Root,
-	destinationRoot *os.Root,
-	destinationName string,
-	relative string,
 	afterCopy func(),
-) (result error) {
+) (fingerprint includedFileFingerprint, result error) {
 	relative, err := validateIncludedPath(relative)
 	if err != nil {
-		return err
+		return fingerprint, err
 	}
 	if filepath.Base(destinationName) != destinationName ||
 		destinationName == "." {
-		return fmt.Errorf(
+		return fingerprint, fmt.Errorf(
 			"destination workspace name %q is invalid",
 			destinationName,
 		)
@@ -834,7 +893,7 @@ func copyIncludedPathAfterCopy(
 		false,
 	)
 	if err != nil {
-		return err
+		return fingerprint, err
 	}
 	if sourceOwned {
 		defer func() {
@@ -843,28 +902,28 @@ func copyIncludedPathAfterCopy(
 	}
 	sourceInfo, err := sourceParent.Lstat(name)
 	if err != nil {
-		return fmt.Errorf("inspect source: %w", err)
+		return fingerprint, fmt.Errorf("inspect source: %w", err)
 	}
 	if !sourceInfo.Mode().IsRegular() ||
 		sourceInfo.Mode()&os.ModeSymlink != 0 {
 		if sourceInfo.Mode()&os.ModeSymlink != 0 {
-			return errors.New("symbolic links are unsupported")
+			return fingerprint, errors.New("symbolic links are unsupported")
 		}
-		return fmt.Errorf("source mode %s is unsupported", sourceInfo.Mode())
+		return fingerprint, fmt.Errorf("source mode %s is unsupported", sourceInfo.Mode())
 	}
 	input, err := sourceParent.Open(name)
 	if err != nil {
-		return fmt.Errorf("open source: %w", err)
+		return fingerprint, fmt.Errorf("open source: %w", err)
 	}
 	defer func() {
 		result = errors.Join(result, input.Close())
 	}()
 	openedInfo, err := input.Stat()
 	if err != nil {
-		return fmt.Errorf("inspect opened source: %w", err)
+		return fingerprint, fmt.Errorf("inspect opened source: %w", err)
 	}
 	if !openedInfo.Mode().IsRegular() || !os.SameFile(sourceInfo, openedInfo) {
-		return errors.New("source changed while opening")
+		return fingerprint, errors.New("source changed while opening")
 	}
 
 	destinationParent, destinationOwned, err := openIncludedParent(
@@ -873,7 +932,7 @@ func copyIncludedPathAfterCopy(
 		true,
 	)
 	if err != nil {
-		return fmt.Errorf("open destination parent: %w", err)
+		return fingerprint, fmt.Errorf("open destination parent: %w", err)
 	}
 	if destinationOwned {
 		defer func() {
@@ -885,14 +944,14 @@ func copyIncludedPathAfterCopy(
 		destinationName,
 		destinationRoot,
 	); err != nil {
-		return fmt.Errorf("verify destination workspace: %w", err)
+		return fingerprint, fmt.Errorf("verify destination workspace: %w", err)
 	}
 	if err := verifyRootEntryUnchanged(
 		destinationRoot,
 		directory,
 		destinationParent,
 	); err != nil {
-		return fmt.Errorf("verify destination parent: %w", err)
+		return fingerprint, fmt.Errorf("verify destination parent: %w", err)
 	}
 
 	temporaryName := includedFileTemporaryName(destinationName)
@@ -902,7 +961,7 @@ func copyIncludedPathAfterCopy(
 		openedInfo.Mode().Perm(),
 	)
 	if err != nil {
-		return fmt.Errorf("create staged destination: %w", err)
+		return fingerprint, fmt.Errorf("create staged destination: %w", err)
 	}
 	outputOpen := true
 	defer func() {
@@ -924,52 +983,52 @@ func copyIncludedPathAfterCopy(
 	copiedDigest := sha256.New()
 	copied, err := io.Copy(io.MultiWriter(output, copiedDigest), input)
 	if err != nil {
-		return fmt.Errorf("copy staged contents: %w", err)
+		return fingerprint, fmt.Errorf("copy staged contents: %w", err)
 	}
 	if afterCopy != nil {
 		afterCopy()
 	}
 	afterCopyInfo, err := input.Stat()
 	if err != nil {
-		return fmt.Errorf("reinspect copied source: %w", err)
+		return fingerprint, fmt.Errorf("reinspect copied source: %w", err)
 	}
 	if copied != openedInfo.Size() ||
 		afterCopyInfo.Size() != openedInfo.Size() ||
 		afterCopyInfo.Mode() != openedInfo.Mode() ||
 		!afterCopyInfo.ModTime().Equal(openedInfo.ModTime()) {
-		return errors.New("source changed while copying")
+		return fingerprint, errors.New("source changed while copying")
 	}
 	if _, err := input.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("rewind copied source: %w", err)
+		return fingerprint, fmt.Errorf("rewind copied source: %w", err)
 	}
 	verifiedDigest := sha256.New()
 	verified, err := io.Copy(verifiedDigest, input)
 	if err != nil {
-		return fmt.Errorf("verify copied source contents: %w", err)
+		return fingerprint, fmt.Errorf("verify copied source contents: %w", err)
 	}
 	afterVerification, err := input.Stat()
 	if err != nil {
-		return fmt.Errorf("reinspect verified source: %w", err)
+		return fingerprint, fmt.Errorf("reinspect verified source: %w", err)
 	}
 	if verified != openedInfo.Size() ||
 		afterVerification.Size() != openedInfo.Size() ||
 		afterVerification.Mode() != openedInfo.Mode() ||
 		!afterVerification.ModTime().Equal(openedInfo.ModTime()) ||
 		!bytes.Equal(copiedDigest.Sum(nil), verifiedDigest.Sum(nil)) {
-		return errors.New("source changed while verifying copied contents")
+		return fingerprint, errors.New("source changed while verifying copied contents")
 	}
 	if err := output.Chmod(openedInfo.Mode().Perm()); err != nil {
-		return fmt.Errorf("set staged destination mode: %w", err)
+		return fingerprint, fmt.Errorf("set staged destination mode: %w", err)
 	}
 	stagedInfo, err := output.Stat()
 	if err != nil {
-		return fmt.Errorf("inspect staged destination: %w", err)
+		return fingerprint, fmt.Errorf("inspect staged destination: %w", err)
 	}
 	if stagedInfo.Mode().Perm() != openedInfo.Mode().Perm() {
-		return errors.New("staged destination mode does not match source")
+		return fingerprint, errors.New("staged destination mode does not match source")
 	}
 	if err := output.Sync(); err != nil {
-		return fmt.Errorf("sync staged destination: %w", err)
+		return fingerprint, fmt.Errorf("sync staged destination: %w", err)
 	}
 
 	if err := verifyRootEntryUnchanged(
@@ -977,19 +1036,19 @@ func copyIncludedPathAfterCopy(
 		destinationName,
 		destinationRoot,
 	); err != nil {
-		return fmt.Errorf("verify destination workspace: %w", err)
+		return fingerprint, fmt.Errorf("verify destination workspace: %w", err)
 	}
 	if err := verifyRootEntryUnchanged(
 		destinationRoot,
 		directory,
 		destinationParent,
 	); err != nil {
-		return fmt.Errorf("verify destination parent: %w", err)
+		return fingerprint, fmt.Errorf("verify destination parent: %w", err)
 	}
 
 	directoryFile, err := openRecordDirectory(destinationParent)
 	if err != nil {
-		return fmt.Errorf("open destination parent for install: %w", err)
+		return fingerprint, fmt.Errorf("open destination parent for install: %w", err)
 	}
 	installed, renameErr := renameRecordFile(
 		directoryFile,
@@ -1001,9 +1060,9 @@ func copyIncludedPathAfterCopy(
 	if !installed {
 		directoryCloseErr := directoryFile.Close()
 		if err := errors.Join(renameErr, directoryCloseErr); err != nil {
-			return fmt.Errorf("install destination: %w", err)
+			return fingerprint, fmt.Errorf("install destination: %w", err)
 		}
-		return errors.New("destination was not installed")
+		return fingerprint, errors.New("destination was not installed")
 	}
 	closeErr := output.Close()
 	outputOpen = false
@@ -1015,23 +1074,26 @@ func copyIncludedPathAfterCopy(
 		syncErr,
 		directoryCloseErr,
 	); err != nil {
-		return fmt.Errorf("sync installed destination: %w", err)
+		return fingerprint, fmt.Errorf("sync installed destination: %w", err)
 	}
 	if err := verifyRootEntryUnchanged(
 		destinationBucket,
 		destinationName,
 		destinationRoot,
 	); err != nil {
-		return fmt.Errorf("reverify destination workspace: %w", err)
+		return fingerprint, fmt.Errorf("reverify destination workspace: %w", err)
 	}
 	if err := verifyRootEntryUnchanged(
 		destinationRoot,
 		directory,
 		destinationParent,
 	); err != nil {
-		return fmt.Errorf("reverify destination parent: %w", err)
+		return fingerprint, fmt.Errorf("reverify destination parent: %w", err)
 	}
-	return nil
+	return includedFileFingerprint{
+		Size:   copied,
+		SHA256: hex.EncodeToString(copiedDigest.Sum(nil)),
+	}, nil
 }
 
 func openIncludedParent(
@@ -1096,8 +1158,9 @@ func openIncludedParent(
 			)
 		case !info.IsDir() || info.Mode()&os.ModeSymlink != 0:
 			return nil, false, fmt.Errorf(
-				"included parent %q is not a real directory",
+				"included parent %q: %w",
 				component,
+				errIncludedParentNotDirectory,
 			)
 		}
 		next, err := openRealRootFromRoot(current, component)

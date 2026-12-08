@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -450,7 +452,7 @@ func (m *Manager) prepare(
 			err,
 		)
 	}
-	copiedPaths, err := m.copyIncludedSelection(
+	fingerprints, err := m.copyIncludedSelection(
 		ctx,
 		sourcePath,
 		sourceRoot,
@@ -463,18 +465,20 @@ func (m *Manager) prepare(
 	if err != nil {
 		return Workspace{}, err
 	}
-	if len(copiedPaths) != len(includedPaths) {
+	copiedPaths := slices.Sorted(maps.Keys(fingerprints))
+	if len(includedPaths) > 0 {
 		record, exists, err := m.readWorkspaceRecord(result.Path)
 		if err == nil && !exists {
 			err = errors.New("workspace: preparation record is missing")
 		}
 		if err == nil {
 			record.IncludedPaths = append([]string{}, copiedPaths...)
+			record.IncludedFingerprints = fingerprints
 			err = m.replaceWorkspaceRecord(record)
 		}
 		if err != nil {
 			return Workspace{}, fmt.Errorf(
-				"workspace: persist copied include paths: %w",
+				"workspace: persist copied include files: %w",
 				err,
 			)
 		}
@@ -1114,28 +1118,31 @@ func (m *Manager) inspectAtRoot(
 		root,
 		"status",
 		"--porcelain=v1",
+		"-z",
 		"--untracked-files=all",
 	)
 	if err != nil {
 		return Workspace{}, fmt.Errorf("workspace: inspect status for %q: %w", path, err)
 	}
 	protectionKnown := recorded != nil && recorded.ProtectionKnown
+	dirty := !protectionKnown || workspaceStatusDirty(status, recorded)
 	var includedPaths []string
-	includedDirty := !protectionKnown
 	if recorded != nil {
 		includedPaths = append([]string(nil), recorded.IncludedPaths...)
+	}
+	if !dirty {
 		for _, relative := range includedPaths {
-			_, pathErr := root.Lstat(relative)
-			switch {
-			case pathErr == nil:
-				includedDirty = true
-			case errors.Is(pathErr, os.ErrNotExist):
-			case pathErr != nil:
+			changed, err := includedFileChanged(root, relative, recorded.IncludedFingerprints[relative])
+			if err != nil {
 				return Workspace{}, fmt.Errorf(
 					"workspace: inspect included path %q: %w",
 					relative,
-					pathErr,
+					err,
 				)
+			}
+			if changed {
+				dirty = true
+				break
 			}
 		}
 	}
@@ -1144,7 +1151,7 @@ func (m *Manager) inspectAtRoot(
 		Repository:        repository,
 		Path:              path,
 		Branch:            branch,
-		Dirty:             workspaceStatusDirty(status, recorded) || includedDirty,
+		Dirty:             dirty,
 		Detached:          detached,
 		gitDirectory:      gitDirectory,
 		directoryIdentity: directoryIdentity,
@@ -1157,13 +1164,14 @@ func workspaceStatusDirty(
 	status []byte,
 	recorded *workspaceRecord,
 ) bool {
-	for _, line := range strings.Split(
-		strings.TrimSpace(string(status)),
-		"\n",
-	) {
-		line = strings.TrimSuffix(line, "\r")
+	for line := range strings.SplitSeq(string(status), "\x00") {
 		if line == "" || isRemovalInternalStatus(line, recorded) {
 			continue
+		}
+		if name, untracked := strings.CutPrefix(line, "?? "); untracked && recorded != nil {
+			if _, included := recorded.IncludedFingerprints[filepath.FromSlash(name)]; included {
+				continue
+			}
 		}
 		return true
 	}

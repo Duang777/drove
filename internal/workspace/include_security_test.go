@@ -85,12 +85,13 @@ func TestCopyIncludedPathUsesOpenedSourceRoot(t *testing.T) {
 		}
 	}
 
-	if err := copyIncludedPath(
+	if _, err := copyIncludedPath(
 		source,
 		destinationBucket,
 		destination,
 		filepath.Base(destinationPath),
 		"secret",
+		nil,
 	); err != nil {
 		t.Fatalf("copy included path: %v", err)
 	}
@@ -131,7 +132,7 @@ func TestCopyIncludedPathRejectsSameSizeRewriteDuringCopy(t *testing.T) {
 	}
 	defer destination.Close()
 
-	err = copyIncludedPathAfterCopy(
+	_, err = copyIncludedPath(
 		source,
 		destinationBucket,
 		destination,
@@ -458,12 +459,13 @@ func TestCopyIncludedPathRejectsSymlinkedParent(t *testing.T) {
 	}
 	defer destination.Close()
 
-	err = copyIncludedPath(
+	_, err = copyIncludedPath(
 		source,
 		destinationBucket,
 		destination,
 		filepath.Base(destinationPath),
 		"linked/secret",
+		nil,
 	)
 	if err == nil || !strings.Contains(err.Error(), "not a real directory") {
 		t.Fatalf("copy through source symlink error = %v", err)
@@ -514,12 +516,13 @@ func TestCopyIncludedPathRejectsSymlinkedDestinationParent(t *testing.T) {
 	}
 	defer destination.Close()
 
-	if err := copyIncludedPath(
+	if _, err := copyIncludedPath(
 		source,
 		destinationBucket,
 		destination,
 		filepath.Base(destinationPath),
 		"nested/secret",
+		nil,
 	); err == nil {
 		t.Fatal("copy accepted a symlinked destination parent")
 	}
@@ -571,12 +574,13 @@ func TestCopyIncludedPathDoesNotFollowMovedDestinationRoot(t *testing.T) {
 	if err := os.Rename(destinationPath, outsidePath); err != nil {
 		t.Fatalf("move destination outside bucket: %v", err)
 	}
-	err = copyIncludedPath(
+	_, err = copyIncludedPath(
 		source,
 		destinationBucket,
 		destination,
 		destinationName,
 		"nested/secret",
+		nil,
 	)
 	if err == nil {
 		t.Fatal("copy accepted a moved destination workspace")

@@ -40,12 +40,13 @@ func TestCopyIncludedPathPreservesModeUnderRestrictiveUmask(t *testing.T) {
 
 	previousUmask := syscall.Umask(0o077)
 	defer syscall.Umask(previousUmask)
-	if err := copyIncludedPath(
+	if _, err := copyIncludedPath(
 		source,
 		destinationBucket,
 		destination,
 		filepath.Base(destinationPath),
 		"shared",
+		nil,
 	); err != nil {
 		t.Fatalf("copy included path: %v", err)
 	}

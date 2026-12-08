@@ -22,7 +22,7 @@ const (
 	repositoryWorkspaceRecordVersion  = 4
 	removalWorkspaceRecordVersion     = 5
 	workspaceRecordVersion            = 6
-	maxWorkspaceRecordSize            = 64 * 1024
+	maxWorkspaceRecordSize            = 2 * 1024 * 1024 // Includes per-file fingerprints.
 )
 
 type workspaceRecord struct {
@@ -42,6 +42,8 @@ type workspaceRecord struct {
 	PreparedStageDirectoryIdentity string                  `json:"prepared_stage_directory_identity,omitempty"`
 	RepositoryEvidence             *repositoryEvidence     `json:"repository_evidence,omitempty"`
 	Removal                        *workspaceRemovalRecord `json:"removal,omitempty"`
+
+	IncludedFingerprints map[string]includedFileFingerprint `json:"included_fingerprints,omitempty"`
 }
 
 type repositoryEvidence struct {
@@ -650,6 +652,18 @@ func (m *Manager) validateWorkspaceRecord(record workspaceRecord) error {
 			)
 		}
 		previous = path
+	}
+	if len(record.IncludedFingerprints) > 0 {
+		if record.Version < workspaceRecordVersion ||
+			!record.ProtectionKnown ||
+			len(record.IncludedFingerprints) != len(record.IncludedPaths) {
+			return errors.New("workspace: include fingerprints do not match protected paths")
+		}
+		for _, path := range record.IncludedPaths {
+			if !record.IncludedFingerprints[path].valid() {
+				return fmt.Errorf("workspace: invalid include fingerprint for %q", path)
+			}
+		}
 	}
 	if record.Removal != nil {
 		operationID, err := uuid.Parse(record.Removal.OperationID)

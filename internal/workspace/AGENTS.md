@@ -151,9 +151,11 @@
   相对操作删除，任一中间 symlink 或目录替换都会使回滚失败。Remove 与 Discard 均先通过 `os.Root` 删除物理
   目录，再仅调用 `git worktree prune --expire now` 清理 stale registration；禁止把受管
   路径交给 Git 执行删除。
-- `.worktreeinclude` 匹配文件不受 Git 跟踪；只要 worktree 中存在创建时记录的路径，
-  `List` 就保守报告 dirty，清理需要显式 `force`。非强制 Remove 在 Git 删除前再次检查，
-  防止首次枚举后出现的 include 文件被当作 ignored 内容删除。
+- `.worktreeinclude` 匹配文件不受 Git 跟踪。sidecar 持久化实际安装副本的大小和
+  SHA-256。`List` 和非强制 `Remove` 从固定 worktree root 校验仍存在的副本，报告
+  内容变更或缺少原始校验值的副本为 dirty。Git status 使用 NUL 分隔的 porcelain
+  记录，只豁免有校验值的副本的未跟踪项，已跟踪改动仍由 Git 报告。非强制 `Remove`
+  在隔离后再次检查，防止首次枚举后写入的 include 文件被当作 ignored 内容删除。
   include 复制前后必须确认已打开源文件的大小、模式和修改时间未变化；临时文件创建、
   原子安装与目录同步都在实际目标父目录句柄内完成，新建的每一级父目录也同步其父目录。
 
