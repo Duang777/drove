@@ -798,13 +798,18 @@ func writeWorktrees(w io.Writer, worktrees []workspace.Workspace) error {
 		return fmt.Errorf("write worktree header: %w", err)
 	}
 	for _, current := range worktrees {
+		details := ""
+		if current.DirtyReason != "" {
+			details = "\n    " + current.DirtyReason
+		}
 		if _, err := fmt.Fprintf(
 			w,
-			"%-38s %-30s %-5t %s\n",
+			"%-38s %-30s %-5t %s%s\n",
 			current.AgentID,
 			current.Branch,
 			current.Dirty,
 			current.Path,
+			details,
 		); err != nil {
 			return fmt.Errorf(
 				"write worktree for agent %q: %w",

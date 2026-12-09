@@ -82,8 +82,9 @@ func (m *Manager) remove(
 		}
 		if !force {
 			return RemovalResult{}, fmt.Errorf(
-				"%w: workspace protection provenance is unknown",
+				"%w: %s",
 				ErrDirty,
+				unknownProtectionReason,
 			)
 		}
 		record = newWorkspaceRecord(target, nil)
@@ -514,8 +515,9 @@ func (m *Manager) validateRemovalSafetyAt(
 	}
 	if !record.ProtectionKnown {
 		return fmt.Errorf(
-			"%w: workspace protection provenance is unknown",
+			"%w: %s",
 			ErrDirty,
+			unknownProtectionReason,
 		)
 	}
 	if pathExists && !facts.registered {
@@ -546,7 +548,7 @@ func (m *Manager) validateRemovalSafetyAt(
 		)
 	}
 	if current.Dirty {
-		return fmt.Errorf("%w: %s", ErrDirty, path)
+		return fmt.Errorf("%w for %q: %s", ErrDirty, record.Path, current.DirtyReason)
 	}
 	return nil
 }

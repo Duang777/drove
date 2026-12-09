@@ -165,9 +165,10 @@ snapshot；切换选择会关闭旧订阅，因此总览不会为所有会话持
 `<data_dir>/worktrees/<repo-hash>/<agent-id>`，Agent 进程直接在这个目录启动。
 
 仓库根目录存在 `.worktreeinclude` 时，Drove 按 gitignore 语义把匹配的未跟踪文件
-复制到新 worktree，例如 `.env` 或本地证书。没有匹配的未跟踪文件不会复制。因为
-Git 不跟踪这些本地文件，含匹配文件的 worktree 会保守标记为 dirty，删除时必须显式
-使用 `--force`。创建事件在 SQLite 中私有记录仓库、worktree 路径和分支；REST、
+复制到新 worktree，例如 `.env` 或本地证书。没有匹配的未跟踪文件不会复制。Drove
+在创建时记录副本的大小和 SHA-256。未修改的副本允许随 worktree 一起删除。有内容
+改动的副本，或旧版 sidecar 中缺少校验值且仍存在的副本，需要显式使用 `--force`。
+创建事件在 SQLite 中私有记录仓库、worktree 路径和分支。REST、
 WebSocket 和公开回放会删除这些字段。
 
 会话退出后 worktree 不会自动删除。`drove worktree rm` 由 daemon 原子确认对应会话

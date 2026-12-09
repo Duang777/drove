@@ -25,7 +25,7 @@ var (
 	// ErrWorkspaceInUse means an active or resuming session still owns the worktree.
 	ErrWorkspaceInUse = errors.New("session: workspace is in use")
 	// ErrWorkspaceDirty means cleanup requires explicit force.
-	ErrWorkspaceDirty = errors.New("session: workspace has uncommitted changes")
+	ErrWorkspaceDirty = errors.New("session: workspace cleanup blocked")
 	// ErrWorkspaceNotFound means no managed worktree matches the Agent ID.
 	ErrWorkspaceNotFound = errors.New("session: workspace not found")
 )

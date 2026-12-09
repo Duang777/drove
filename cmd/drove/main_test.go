@@ -477,10 +477,11 @@ func TestWriteWorktrees(t *testing.T) {
 	branch := "feature/isolated-worktree-with-a-long-name"
 	var output bytes.Buffer
 	err := writeWorktrees(&output, []workspace.Workspace{{
-		AgentID: "11111111-1111-4111-8111-111111111111",
-		Branch:  branch,
-		Path:    "/tmp/drove/worktree",
-		Dirty:   true,
+		AgentID:     "11111111-1111-4111-8111-111111111111",
+		Branch:      branch,
+		Path:        "/tmp/drove/worktree",
+		Dirty:       true,
+		DirtyReason: `.worktreeinclude copy ".env" has changed`,
 	}})
 	if err != nil {
 		t.Fatalf("write worktrees: %v", err)
@@ -489,7 +490,7 @@ func TestWriteWorktrees(t *testing.T) {
 		"AGENT ID",
 		branch,
 		"true",
-		"/tmp/drove/worktree",
+		"/tmp/drove/worktree\n    " + `.worktreeinclude copy ".env" has changed`,
 	} {
 		if !strings.Contains(output.String(), want) {
 			t.Fatalf("output = %q, want %q", output.String(), want)
