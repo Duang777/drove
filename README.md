@@ -76,6 +76,8 @@ Hub 的输出块，再更新私有终端屏幕。终端查询应答直接写回�
 
 需要 Go 1.24.2 或更高版本。PTY 依赖 `github.com/creack/pty`，在 Linux 和 macOS 上构建；Windows 不在支持范围内。CI 在 Ubuntu 上跑 Go 1.24.2 和当前 stable。仓库还没有 release，请从源码构建。`drove` 和 `droved` 必须放在同一目录：CLI 在旁边找 daemon，daemon 在旁边找 hook relay。
 
+开发时常用的 Makefile 目标：`make test` 跑全部单元测试（含 race），`make lint` 做 gofmt 和 go vet。
+
 ```bash
 git clone https://github.com/Duang777/drove.git
 cd drove
