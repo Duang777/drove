@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -258,8 +259,18 @@ func TestPrepareListAndCleanupWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list worktrees: %v", err)
 	}
-	if len(listed) != 1 || !listed[0].Dirty || listed[0].Branch != prepared.Branch {
+	if len(listed) != 1 || listed[0].Dirty || listed[0].Branch != prepared.Branch {
 		t.Fatalf("listed worktrees = %+v", listed)
+	}
+
+	included := filepath.Join(prepared.Path, ".env")
+	if err := os.WriteFile(included, []byte("TOKEN=other\n"), 0o600); err != nil {
+		t.Fatalf("rewrite included file with same size: %v", err)
+	}
+	assertWorktreeRemovalBlocked(t, manager, testAgentID, `.worktreeinclude copy ".env" has changed`)
+	assertFileContents(t, included, "TOKEN=other\n")
+	if err := os.WriteFile(included, []byte("TOKEN=local\n"), 0o600); err != nil {
+		t.Fatalf("restore included file: %v", err)
 	}
 
 	if err := os.WriteFile(
@@ -269,21 +280,102 @@ func TestPrepareListAndCleanupWorktree(t *testing.T) {
 	); err != nil {
 		t.Fatalf("dirty tracked file: %v", err)
 	}
-	if _, err := removeWorkspace(
-		t,
-		manager,
-		context.Background(),
-		testAgentID,
-		false,
-	); !errors.Is(err, ErrDirty) {
-		t.Fatalf("cleanup dirty worktree error = %v, want ErrDirty", err)
-	}
+	assertWorktreeRemovalBlocked(t, manager, testAgentID, "uncommitted Git changes")
 	removed, err := removeWorkspace(t, manager, context.Background(), testAgentID, true)
 	if err != nil {
 		t.Fatalf("force cleanup worktree: %v", err)
 	}
 	if removed.Path != prepared.Path {
 		t.Fatalf("removed workspace = %+v, want path %q", removed, prepared.Path)
+	}
+	if _, err := os.Lstat(prepared.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("removed worktree still exists or inspect failed: %v", err)
+	}
+	runGit(t, repository, "show-ref", "--verify", "refs/heads/"+prepared.Branch)
+}
+
+func TestCleanupUnchangedIncludedFilesWithoutForce(t *testing.T) {
+	repository := newTestRepository(t)
+	files := map[string]string{
+		".worktreeinclude":   ".env\nlocal settings.txt\n",
+		".env":               "TOKEN=local\n",
+		"local settings.txt": "settings\n",
+	}
+	for name, contents := range files {
+		if err := os.WriteFile(filepath.Join(repository, name), []byte(contents), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	dataDir := filepath.Join(t.TempDir(), "data")
+	manager, err := New(dataDir)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	ctx := context.Background()
+	prepared, err := manager.Prepare(ctx, repository, "", testAgentID)
+	if err != nil {
+		t.Fatalf("prepare worktree: %v", err)
+	}
+	if err := manager.AcknowledgePreparation(prepared); err != nil {
+		t.Fatalf("acknowledge preparation: %v", err)
+	}
+	assertFileContents(t, filepath.Join(prepared.Path, ".env"), "TOKEN=local\n")
+	assertFileContents(t, filepath.Join(prepared.Path, "local settings.txt"), "settings\n")
+	manager, err = New(dataDir)
+	if err != nil {
+		t.Fatalf("restart manager: %v", err)
+	}
+	listed, err := manager.List(ctx)
+	if err != nil || len(listed) != 1 || listed[0].Dirty || listed[0].DirtyReason != "" {
+		t.Errorf("list worktrees = %+v, %v, want one clean worktree", listed, err)
+	}
+
+	untracked := filepath.Join(prepared.Path, "other.txt")
+	if err := os.WriteFile(untracked, []byte("new work\n"), 0o600); err != nil {
+		t.Fatalf("write untracked file: %v", err)
+	}
+	assertWorktreeRemovalBlocked(t, manager, prepared.AgentID, "uncommitted Git changes")
+	assertFileContents(t, untracked, "new work\n")
+	if err := os.Remove(untracked); err != nil {
+		t.Fatalf("remove untracked file: %v", err)
+	}
+
+	record, exists, err := manager.readWorkspaceRecord(prepared.Path)
+	if err != nil || !exists {
+		t.Fatalf("read workspace record: exists=%v err=%v", exists, err)
+	}
+	legacy := record
+	legacy.Version = removalWorkspaceRecordVersion
+	legacy.IncludedFingerprints = nil
+	if err := manager.replaceWorkspaceRecord(legacy); err != nil {
+		t.Fatalf("write record without fingerprints: %v", err)
+	}
+	includedNames := []string{".env", "local settings.txt"}
+	for _, name := range includedNames {
+		assertWorktreeRemovalBlocked(
+			t, manager, prepared.AgentID,
+			"legacy record is missing a checksum for .worktreeinclude copy "+strconv.Quote(name)+
+				". Review and move the recorded include copies out of the worktree, then retry",
+		)
+		if err := os.Remove(filepath.Join(prepared.Path, name)); err != nil {
+			t.Fatalf("remove legacy copy %q: %v", name, err)
+		}
+	}
+	listed, err = manager.List(ctx)
+	if err != nil || len(listed) != 1 || listed[0].Dirty || listed[0].DirtyReason != "" {
+		t.Fatalf("list after moving legacy copies = %+v, %v, want one clean worktree", listed, err)
+	}
+	if err := manager.replaceWorkspaceRecord(record); err != nil {
+		t.Fatalf("restore workspace record: %v", err)
+	}
+	for _, name := range includedNames {
+		if err := os.WriteFile(filepath.Join(prepared.Path, name), []byte(files[name]), 0o600); err != nil {
+			t.Fatalf("restore %s: %v", name, err)
+		}
+	}
+
+	if _, err := removeWorkspace(t, manager, ctx, prepared.AgentID, false); err != nil {
+		t.Fatalf("cleanup unchanged worktree: %v", err)
 	}
 	if _, err := os.Lstat(prepared.Path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("removed worktree still exists or inspect failed: %v", err)
@@ -2466,4 +2558,19 @@ func removeWorkspace(
 		return result.Removal.Workspace, err
 	}
 	return result.Removal.Workspace, nil
+}
+
+func assertWorktreeRemovalBlocked(t *testing.T, manager *Manager, agentID, want string) {
+	t.Helper()
+	ctx := context.Background()
+	listed, err := manager.List(ctx)
+	if err != nil || len(listed) != 1 || listed[0].AgentID != agentID ||
+		!listed[0].Dirty || listed[0].DirtyReason != want {
+		t.Errorf("list worktrees = %+v, %v, want dirty reason %q for %s", listed, err, want, agentID)
+	}
+	result, err := manager.Remove(ctx, agentID, false)
+	if result.State != RemovalUnchanged || !errors.Is(err, ErrDirty) ||
+		!strings.Contains(err.Error(), want) {
+		t.Fatalf("remove = %+v, %v, want unchanged with ErrDirty and reason %q", result, err, want)
+	}
 }

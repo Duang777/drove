@@ -1963,15 +1963,15 @@ func TestWorkspaceStatusDirtyIgnoresOnlyActiveRemovalFiles(t *testing.T) {
 	temporary := removalMarkerTemporaryPrefix(record) +
 		"49494949-4949-4949-8949-494949494949"
 	clean := []byte(
-		"?? " + removalMarkerName(record) + "\n" +
-			"?? " + temporary + "\n",
+		"?? " + removalMarkerName(record) + "\x00" +
+			"?? " + temporary + "\x00",
 	)
 	if workspaceStatusDirty(clean, &record) {
 		t.Fatalf("active removal files were classified as dirty: %q", clean)
 	}
 	for _, dirty := range [][]byte{
-		[]byte("?? " + removalMarkerTemporaryPrefix(record) + "not-a-uuid\n"),
-		[]byte("?? .drove-removal-other.install-49494949-4949-4949-8949-494949494949\n"),
+		[]byte("?? " + removalMarkerTemporaryPrefix(record) + "not-a-uuid\x00"),
+		[]byte("?? .drove-removal-other.install-49494949-4949-4949-8949-494949494949\x00"),
 	} {
 		if !workspaceStatusDirty(dirty, &record) {
 			t.Fatalf("unrelated removal file was ignored: %q", dirty)
